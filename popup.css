@@ -93,11 +93,37 @@ body {
   font-weight: 400;
 }
 
+.format-row {
+  align-items: center;
+  margin-top: 2px;
+}
+
+.format-select {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 8px;
+  cursor: pointer;
+  outline: none;
+}
+
+.format-select:focus {
+  border-color: #10a37f;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+}
+
 .export-btn {
-  width: 100%;
+  flex: 1;
   border: none;
   border-radius: 8px;
-  padding: 10px 14px;
+  padding: 10px 12px;
   font-size: 13px;
   font-weight: 600;
   background: #10a37f;
@@ -113,6 +139,31 @@ body {
 .export-btn:disabled {
   background: #cbd5e1;
   color: #475569;
+  cursor: not-allowed;
+}
+
+.copy-btn {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  background: #ffffff;
+  color: #0f172a;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.copy-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+}
+
+.copy-btn:disabled {
+  background: #f8fafc;
+  color: #94a3b8;
+  border-color: #e2e8f0;
   cursor: not-allowed;
 }
 

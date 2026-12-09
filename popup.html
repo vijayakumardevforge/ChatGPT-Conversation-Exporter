@@ -9,10 +9,10 @@
 <body>
   <main class="card">
     <header class="header">
-      <div class="badge" aria-hidden="true">TXT</div>
+      <div class="badge" aria-hidden="true">EXP</div>
       <div>
         <h1 class="app-title">ChatGPT Conversation Exporter</h1>
-        <p class="subtitle">Read-only local DOM export</p>
+        <p class="subtitle">Fast local DOM export</p>
       </div>
     </header>
 
@@ -25,11 +25,25 @@
         <span class="label">Messages</span>
         <span id="msg-count" class="value muted">—</span>
       </div>
+      <div class="info-row format-row">
+        <label class="label" for="format-select">Format</label>
+        <select id="format-select" class="format-select">
+          <option value="txt">Plain Text (.txt)</option>
+          <option value="md">Markdown (.md)</option>
+          <option value="json">JSON (.json)</option>
+          <option value="pdf">PDF (Save as PDF)</option>
+        </select>
+      </div>
     </section>
 
-    <button id="export-btn" class="export-btn" type="button" disabled>
-      Export Chat as TXT
-    </button>
+    <div class="actions">
+      <button id="export-btn" class="export-btn" type="button" disabled>
+        Export TXT
+      </button>
+      <button id="copy-btn" class="copy-btn" type="button" disabled title="Copy formatted conversation to clipboard">
+        Copy
+      </button>
+    </div>
 
     <p id="status-msg" class="status hidden" role="status" aria-live="polite"></p>
     <p id="warning-msg" class="warning hidden" role="note"></p>

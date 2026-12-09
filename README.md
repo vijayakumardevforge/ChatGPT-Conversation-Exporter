@@ -1,14 +1,18 @@
 # ChatGPT Conversation Exporter
 
-A lightweight Chrome Extension (Manifest V3) built with vanilla HTML, CSS, and JavaScript to export your currently open ChatGPT conversation into a clean plain-text (`.txt`) file with one click.
+A lightweight Chrome Extension (Manifest V3) built with vanilla HTML, CSS, and JavaScript to export or copy your currently open ChatGPT conversation in `.txt`, `.md`, `.json`, or `.pdf` format with one click.
 
 ## Features
 
-- **One-click `.txt` export** from `https://chatgpt.com/c/*` and `https://chatgpt.com/share/*` pages.
-- **Full-conversation DOM capture:** Automatically scrolls to load older history chunks and walks from top to bottom so virtualized messages and lazy-rendered code blocks are captured in chronological order, then restores your scroll position.
-- **Readable formatting:** Preserves headings, paragraphs, nested lists, Markdown pipe tables, blockquotes, and fenced code blocks while ignoring navigation menus, sidebars, and action buttons.
-- **Clean filenames:** Uses the conversation title with invalid filename characters removed.
-- **100% local & read-only:** No backend servers, no external APIs, no network requests, no page reloads, and no access to cookies, passwords, or credentials.
+- **Multiple clean export formats:**
+  - **Plain Text (`.txt`)**: Readable transcript with `USER:` / `CHATGPT:` sections.
+  - **Markdown (`.md`)**: Headings, bullet lists, tables, blockquotes, and fenced code blocks preserved cleanly.
+  - **JSON (`.json`)**: Structured metadata and ordered `{ role, content }` message array.
+  - **PDF (`.pdf`)**: Opens a clean local printable view (`print.html`) and triggers Chrome's built-in **Save as PDF** dialog with zero external libraries.
+- **One-click Copy:** Copy the formatted conversation directly to your clipboard (reuses the collected conversation in memory when switching formats or copying after export).
+- **Fast full-conversation capture:** Automatically loads older history chunks and walks top-to-bottom using a skip-cache for already-parsed messages, larger viewport steps, and frame-based settling so long multi-month / 1-year chats finish much faster, then restores your scroll position.
+- **Supports `/c/` and `/share/` pages** on `https://chatgpt.com/`.
+- **100% local & read-only:** No backend servers, no external APIs, no third-party libraries, no network requests, no page reloads, and no access to cookies, passwords, or credentials.
 
 ## Project Structure
 
@@ -17,8 +21,10 @@ chatgpt-exporter/
 ├── manifest.json   # Chrome Extension Manifest V3 configuration
 ├── popup.html      # Compact extension popup UI
 ├── popup.css       # Popup styling
-├── popup.js        # Tab inspection, progress polling, TXT formatting, and download trigger
-├── content.js      # Read-only DOM scroll collector and message parser
+├── popup.js        # Tab inspection, progress polling, format builders, copy & download
+├── content.js      # Fast read-only DOM scroll collector and message parser
+├── print.html      # Printable PDF layout (native Save as PDF)
+├── print.js        # CSP-safe renderer for print.html
 ├── README.md       # Documentation and usage instructions
 └── LICENSE         # MIT License
 ```
@@ -37,32 +43,10 @@ chatgpt-exporter/
 ## How to Use
 
 1. Open any ChatGPT conversation on `chatgpt.com` (`/c/...` or `/share/...`).
-2. Click the **ChatGPT Conversation Exporter** icon in the Chrome toolbar (you can pin it from the puzzle-piece Extensions menu for quick access).
-3. Verify the conversation title and visible message count in the popup.
-4. Click **Export Chat as TXT**.
-5. Keep the popup open for a few seconds while it loads older history (for long chats) and collects all messages.
-6. Once finished, `<Conversation Title>.txt` will automatically download to your browser's Downloads folder.
-
-### Output Format
-
-```text
-CHATGPT CONVERSATION EXPORT
-
-Title: <Conversation Title>
-Export Date: <Date and Time>
-
-----------------------------------------
-
-USER:
-<Message content>
-
-----------------------------------------
-
-CHATGPT:
-<Response content>
-
-----------------------------------------
-```
+2. Click the **ChatGPT Conversation Exporter** icon in the Chrome toolbar.
+3. Choose a format (`Plain Text (.txt)`, `Markdown (.md)`, `JSON (.json)`, or `PDF (Save as PDF)`).
+4. Click **Export ...** to download (or open the Save as PDF dialog), or click **Copy** to copy the formatted chat to your clipboard.
+5. Keep the popup open until scanning finishes; once collected, switching formats or clicking **Copy** runs instantly from the open popup session cache.
 
 ## Privacy & Limitations
 

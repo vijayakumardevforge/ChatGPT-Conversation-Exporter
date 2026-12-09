@@ -7,7 +7,7 @@
     }
   }
 
-  const EXTRACTOR_VERSION = 7;
+  const EXTRACTOR_VERSION = 8;
   const CONVERSATION_PATH_RE = /^\/(c|share)\/[^/]+/;
 
   const exportState = {
@@ -21,6 +21,10 @@
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
   }
 
   function isConversationPage() {
@@ -745,6 +749,177 @@
     return false;
   }
 
+  function getQuickTopSignature(root) {
+    const first =
+      root.querySelector("[data-message-author-role]") ||
+      root.querySelector('[data-testid^="conversation-turn-"], article') ||
+      findTurnHeadings(root)[0]?.el ||
+      root.querySelector('.markdown, .prose, .whitespace-pre-wrap');
+    if (!first) return "";
+    const id = getMessageStableId(first);
+    if (id) return id;
+    return (first.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+  }
+
+  function hasVisibleUnrenderedCode(root) {
+    const pres = root.querySelectorAll("pre");
+    for (const pre of pres) {
+      const rect = pre.getBoundingClientRect();
+      if (rect.bottom < -100 || rect.top > window.innerHeight + 100) continue;
+      const hasCm = pre.querySelector(".cm-line");
+      const codeEl = pre.querySelector("code, .cm-content");
+      if (!hasCm && (!codeEl || !(codeEl.textContent || "").trim())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function buildFastKey(el, role, rawNorm, prevNorm) {
+    const stableId = getMessageStableId(el);
+    if (stableId) return role + "::" + stableId;
+    const head = rawNorm.slice(0, 140);
+    if (rawNorm.length <= 25 && prevNorm) {
+      return role + "::" + head + "::after:" + prevNorm.slice(0, 50);
+    }
+    return role + "::" + head;
+  }
+
+  function collectSnapshotInto(root, collected, indexByKey, atBottom, remainingBelow) {
+    // Fast-path collector: if a message with stable key was already parsed with 0 unrendered code blocks,
+    // skip re-parsing its DOM subtree on overlapping scroll steps.
+    const rawItems = [];
+
+    const roleNodes = root.querySelectorAll("[data-message-author-role]");
+    if (roleNodes.length > 0) {
+      for (const msgEl of roleNodes) {
+        if (msgEl.closest("nav, aside, form")) continue;
+        const rawRole = (msgEl.getAttribute("data-message-author-role") || "").toLowerCase();
+        if (rawRole !== "user" && rawRole !== "assistant" && rawRole !== "model") continue;
+        rawItems.push({ el: msgEl, role: rawRole === "user" ? "USER" : "CHATGPT", mode: "role" });
+      }
+    }
+
+    const hasBothRoles =
+      rawItems.some((x) => x.role === "USER") && rawItems.some((x) => x.role === "CHATGPT");
+
+    if (!hasBothRoles) {
+      const turns = root.querySelectorAll('[data-testid^="conversation-turn-"], article');
+      const turnItems = [];
+      for (const turn of turns) {
+        if (turn.closest("nav, aside, form")) continue;
+        const headingsInTurn = findTurnHeadings(turn);
+        const hasBothHeadings =
+          headingsInTurn.some((h) => h.role === "USER") &&
+          headingsInTurn.some((h) => h.role === "CHATGPT");
+        if (hasBothHeadings) {
+          // Combined turn wrapper: fall back to full extractor for this viewport.
+          turnItems.length = 0;
+          break;
+        }
+        const label = detectTurnElementRole(turn);
+        if (label) turnItems.push({ el: turn, role: label, mode: "turn" });
+      }
+      if (
+        turnItems.some((x) => x.role === "USER") &&
+        turnItems.some((x) => x.role === "CHATGPT")
+      ) {
+        rawItems.length = 0;
+        rawItems.push(...turnItems);
+      }
+    }
+
+    // If Strategy 1/2 fast scan didn't cover both roles, run the full multi-strategy extractor.
+    if (
+      !(rawItems.some((x) => x.role === "USER") && rawItems.some((x) => x.role === "CHATGPT"))
+    ) {
+      const snap = extractSnapshotMessages(root);
+      for (const rec of snap) {
+        if (!atBottom && remainingBelow > 800 && rec.top > window.innerHeight + 450) {
+          continue;
+        }
+        if (!indexByKey.has(rec.key)) {
+          indexByKey.set(rec.key, collected.length);
+          collected.push(rec);
+        } else {
+          const idx = indexByKey.get(rec.key);
+          const existing = collected[idx];
+          if (
+            rec.unrenderedCount < existing.unrenderedCount ||
+            (rec.unrenderedCount === existing.unrenderedCount &&
+              rec.content.length > existing.content.length)
+          ) {
+            collected[idx] = rec;
+          }
+        }
+      }
+      return;
+    }
+
+    let prevNorm = "";
+    for (const item of rawItems) {
+      const { el, role, mode } = item;
+      const rect = el.getBoundingClientRect();
+      const rawNorm = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const fastKey = buildFastKey(el, role, rawNorm, prevNorm);
+      prevNorm = rawNorm;
+
+      if (!atBottom && remainingBelow > 800 && rect.top > window.innerHeight + 450) {
+        continue;
+      }
+
+      if (indexByKey.has(fastKey)) {
+        const existing = collected[indexByKey.get(fastKey)];
+        if (existing.unrenderedCount === 0) {
+          continue;
+        }
+      }
+
+      const localStats = { unrenderedCodeBlocks: 0 };
+      let text = extractChildrenBlocks(el, 0, localStats).trim();
+
+      if (mode === "role" && role === "USER") {
+        const turnEl = el.closest('article, [data-testid^="conversation-turn-"]');
+        if (turnEl) {
+          const attachImgs = turnEl.querySelectorAll('img[alt="User attachment"]');
+          if (attachImgs.length > 0 && !text.includes("[User attachment]")) {
+            const attachments = Array.from(attachImgs).map((img) => {
+              const src = img.getAttribute("src") || "";
+              return src ? "[User attachment: " + src + "]" : "[User attachment]";
+            });
+            text = text ? attachments.join("\n") + "\n\n" + text : attachments.join("\n");
+          }
+        }
+      }
+
+      if (!text) continue;
+
+      const rec = {
+        key: fastKey,
+        role,
+        content: text,
+        top: rect.top,
+        unrenderedCount: localStats.unrenderedCodeBlocks,
+        _el: el
+      };
+
+      if (!indexByKey.has(fastKey)) {
+        indexByKey.set(fastKey, collected.length);
+        collected.push(rec);
+      } else {
+        const idx = indexByKey.get(fastKey);
+        const existing = collected[idx];
+        if (
+          rec.unrenderedCount < existing.unrenderedCount ||
+          (rec.unrenderedCount === existing.unrenderedCount &&
+            rec.content.length > existing.content.length)
+        ) {
+          collected[idx] = rec;
+        }
+      }
+    }
+  }
+
   async function runFullConversationExport() {
     if (exportState.running) return;
     exportState.running = true;
@@ -781,50 +956,49 @@
       } else {
         const origTop = scroller.scrollTop;
 
-        // Phase 1: Scroll to the very top to trigger any lazy-loaded older history chunks.
+        // Phase 1: Scroll quickly to the top to trigger lazy-loaded older history chunks.
         exportState.phase = "loading_history";
         let stableTopTicks = 0;
         let lastScrollHeight = scroller.scrollHeight;
-        let lastFirstKey = "";
+        let lastFirstSig = "";
 
-        for (let step = 0; step < 150; step++) {
+        for (let step = 0; step < 180; step++) {
           if (scroller.scrollTop === 0 && step > 0) {
             scroller.scrollTop = 40;
           }
           scroller.scrollTop = 0;
           scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-          await sleep(320);
+          await nextFrame();
+          await sleep(140);
 
           let waitTries = 0;
-          while (hasOlderMessagesLoading(root) && waitTries < 12) {
-            await sleep(200);
+          while (hasOlderMessagesLoading(root) && waitTries < 16) {
+            await sleep(120);
             waitTries++;
           }
 
-          const currentMsgs = extractSnapshotMessages(root);
-          const firstKey = currentMsgs.length ? currentMsgs[0].key : "";
+          const firstSig = getQuickTopSignature(root);
           const curHeight = scroller.scrollHeight;
 
           if (
             scroller.scrollTop <= 4 &&
             curHeight === lastScrollHeight &&
-            firstKey === lastFirstKey &&
+            firstSig === lastFirstSig &&
             !hasOlderMessagesLoading(root)
           ) {
             stableTopTicks++;
-            if (stableTopTicks >= 3) break;
+            if (stableTopTicks >= 2) break;
           } else {
             stableTopTicks = 0;
           }
 
           lastScrollHeight = curHeight;
-          lastFirstKey = firstKey;
+          lastFirstSig = firstSig;
         }
 
         stillLoadingOlder = hasOlderMessagesLoading(root);
 
-        // Phase 2: Scroll smoothly from top to bottom to collect every virtualized turn
-        // and force lazy-rendered code blocks to render as they pass through the viewport.
+        // Phase 2: Fast overlapping scroll pass from top to bottom with DOM skip-cache.
         exportState.phase = "collecting";
         const collected = [];
         const indexByKey = new Map();
@@ -833,37 +1007,20 @@
         let prevScrollTop = -1;
         let stuckTicks = 0;
 
-        for (let iter = 0; iter < 500; iter++) {
+        for (let iter = 0; iter < 800; iter++) {
           scroller.scrollTop = pos;
-          await sleep(160);
+          await nextFrame();
+          await sleep(55);
+
+          if (hasVisibleUnrenderedCode(root)) {
+            await sleep(90);
+          }
 
           const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
           const atBottom = scroller.scrollTop >= maxScroll - 30;
           const remainingBelow = maxScroll - scroller.scrollTop;
-          const snap = extractSnapshotMessages(root);
 
-          for (const rec of snap) {
-            // Skip pinned tail anchor turns sitting far below the active scroll window
-            // until the scroller actually reaches the bottom section.
-            if (!atBottom && remainingBelow > 800 && rec.top > window.innerHeight + 450) {
-              continue;
-            }
-
-            if (!indexByKey.has(rec.key)) {
-              indexByKey.set(rec.key, collected.length);
-              collected.push(rec);
-            } else {
-              const idx = indexByKey.get(rec.key);
-              const existing = collected[idx];
-              const betterRender =
-                rec.unrenderedCount < existing.unrenderedCount ||
-                (rec.unrenderedCount === existing.unrenderedCount &&
-                  rec.content.length > existing.content.length);
-              if (betterRender) {
-                collected[idx] = rec;
-              }
-            }
-          }
+          collectSnapshotInto(root, collected, indexByKey, atBottom, remainingBelow);
 
           exportState.collectedCount = collected.length;
           exportState.percent = maxScroll > 0
@@ -874,7 +1031,7 @@
             break;
           }
 
-          const stepPx = Math.max(240, Math.floor(scroller.clientHeight * 0.65));
+          const stepPx = Math.max(320, Math.floor(scroller.clientHeight * 0.85));
           if (Math.abs(scroller.scrollTop - prevScrollTop) < 5) {
             stuckTicks++;
             if (stuckTicks >= 4) break;
@@ -886,7 +1043,6 @@
           prevScrollTop = scroller.scrollTop;
         }
 
-        // Restore the user's original scroll position cleanly.
         scroller.scrollTop = origTop;
         finalRecords = collected;
       }
@@ -934,6 +1090,7 @@
         ok: true,
         extractorVersion: EXTRACTOR_VERSION,
         title: getConversationTitle(),
+        sourceUrl: window.location.href,
         messages,
         totalCount: messages.length,
         userCount,
