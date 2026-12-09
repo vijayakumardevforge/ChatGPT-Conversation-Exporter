@@ -7,7 +7,7 @@
   const statusEl = document.getElementById("status-msg");
   const warningEl = document.getElementById("warning-msg");
 
-  const EXPECTED_VERSION = 8;
+  const EXPECTED_VERSION = 9;
   const PRINT_STORAGE_KEY = "chatgptExporterPrintPayload";
 
   const FORMAT_LABELS = {
@@ -25,6 +25,7 @@
 
   let activeTabId = null;
   let pollTimer = null;
+  let pollInFlight = false;
   let isBusy = false;
   let pendingAction = "download";
   let cachedExportData = null;
@@ -53,13 +54,15 @@
     isBusy = busy;
     formatSelect.disabled = busy;
     exportBtn.disabled = busy;
-    copyBtn.disabled = busy;
+    copyBtn.disabled = false;
     if (busy) {
       exportBtn.textContent = actionMode === "copy" ? "Collecting..." : "Exporting...";
-      copyBtn.textContent = actionMode === "copy" ? "Copying..." : "Copy";
+      copyBtn.textContent = "Stop";
+      copyBtn.title = "Stop scanning and export messages collected so far";
     } else {
       exportBtn.textContent = FORMAT_LABELS[formatSelect.value] || "Export TXT";
       copyBtn.textContent = "Copy";
+      copyBtn.title = "Copy formatted conversation to clipboard";
     }
   }
 
@@ -324,7 +327,8 @@
   }
 
   async function pollExportProgress() {
-    if (!activeTabId) return;
+    if (!activeTabId || pollInFlight) return;
+    pollInFlight = true;
     try {
       const st = await sendTabMessage(activeTabId, { action: "getExportStatus" });
       if (!st || !st.ok) {
@@ -334,8 +338,28 @@
         return;
       }
 
+      const secs = Math.max(0, Math.round((st.elapsedMs || 0) / 1000));
+
+      if (st.phase === "starting") {
+        showStatus("Starting scan... (" + secs + "s)", "info");
+        return;
+      }
+
       if (st.phase === "loading_history") {
-        showStatus("Loading full conversation history from top... (keep popup open)", "info");
+        if (st.collectedCount > 0) {
+          countEl.textContent = st.collectedCount + " loaded";
+          countEl.classList.remove("muted");
+        }
+        showStatus(
+          "Loading history (step " +
+            (st.historyStep || 1) +
+            ", " +
+            (st.collectedCount || 0) +
+            " msgs, " +
+            secs +
+            "s)...",
+          "info"
+        );
         return;
       }
 
@@ -343,7 +367,13 @@
         countEl.textContent = st.collectedCount + " collected";
         countEl.classList.remove("muted");
         showStatus(
-          "Collecting full chat: " + st.percent + "% (" + st.collectedCount + " messages)...",
+          "Collecting chat: " +
+            st.percent +
+            "% (" +
+            st.collectedCount +
+            " msgs, " +
+            secs +
+            "s)...",
           "info"
         );
         return;
@@ -368,6 +398,8 @@
         "error"
       );
       setControlsBusy(false, pendingAction);
+    } finally {
+      pollInFlight = false;
     }
   }
 
@@ -480,7 +512,20 @@
 
   formatSelect.addEventListener("change", updateActionLabels);
   exportBtn.addEventListener("click", () => startAction("download"));
-  copyBtn.addEventListener("click", () => startAction("copy"));
+  copyBtn.addEventListener("click", async () => {
+    if (isBusy) {
+      if (!activeTabId) return;
+      copyBtn.disabled = true;
+      copyBtn.textContent = "Stopping...";
+      try {
+        await sendTabMessage(activeTabId, { action: "stopExport" });
+      } catch {
+        // Ignore stop errors; polling will surface connection loss if any.
+      }
+      return;
+    }
+    startAction("copy");
+  });
 
   document.addEventListener("DOMContentLoaded", initPopup);
 })();
