@@ -7,7 +7,7 @@
     }
   }
 
-  const EXTRACTOR_VERSION = 9;
+  const EXTRACTOR_VERSION = 10;
   const CONVERSATION_PATH_RE = /^\/(c|share)\/[^/]+/;
 
   const exportState = {
@@ -795,13 +795,33 @@
   }
 
   function hasOlderMessagesLoading(root) {
-    const statusNodes = root.querySelectorAll('[role="status"], [aria-busy="true"], span, p');
+    const statusNodes = root.querySelectorAll(
+      '[role="progressbar"], [aria-busy="true"], [role="status"], span, p, div'
+    );
     const limit = Math.min(statusNodes.length, 60);
     for (let i = 0; i < limit; i++) {
       const el = statusNodes[i];
+      if (el.closest("[data-message-author-role]")) continue;
+      if (el.getAttribute("role") === "progressbar" || el.getAttribute("aria-busy") === "true") {
+        const rect = el.getBoundingClientRect();
+        if (rect.top >= -100 && rect.top <= 420) return true;
+      }
       if (el.children.length > 2) continue;
       const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-      if (txt.length > 0 && txt.length <= 80 && /loading older messages|loading previous/i.test(txt)) {
+      if (
+        txt.length > 0 &&
+        txt.length <= 80 &&
+        /loading older|loading earlier|loading previous|loading messages|fetching/i.test(txt)
+      ) {
+        return true;
+      }
+    }
+
+    const spinners = root.querySelectorAll('svg.animate-spin, [class*="animate-spin"]');
+    for (const sp of spinners) {
+      if (sp.closest("[data-message-author-role]")) continue;
+      const rect = sp.getBoundingClientRect();
+      if (rect.top >= -40 && rect.top <= 300) {
         return true;
       }
     }
@@ -1018,65 +1038,77 @@
       } else {
         const origTop = scroller.scrollTop;
 
-        // Phase 1: Scroll to the top to load older history chunks (capped so it never stalls).
+        // Phase 1: Scroll to the top and keep waiting as long as older history chunks load.
         exportState.phase = "loading_history";
         exportState.collectedCount = countPotentialMessages(root);
 
         let stableTopTicks = 0;
+        let sawHistoryGrowth = false;
         let lastScrollHeight = scroller.scrollHeight;
         let lastFirstSig = getQuickTopSignature(root);
-        const phase1Start = Date.now();
+        let lastMsgCount = exportState.collectedCount;
+        let lastProgressAt = Date.now();
         let immobilityTicks = 0;
 
-        for (let step = 0; step < 35; step++) {
+        for (let step = 0; step < 300; step++) {
           if (exportState.cancelRequested) break;
-          if (Date.now() - phase1Start > 15000) break;
+          if (Date.now() - lastProgressAt > 12000) break;
 
           exportState.historyStep = step + 1;
 
-          if (scroller.scrollTop === 0 && step > 0) {
-            scroller.scrollTop = 40;
+          if (scroller.scrollTop <= 2 && step > 0) {
+            scroller.scrollTop = 60;
+            scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+            await sleep(20);
           }
           scroller.scrollTop = 0;
           scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
           await nextFrame(35);
-          await sleep(140);
+          await sleep(240);
 
           let waitTries = 0;
           while (
             !exportState.cancelRequested &&
             hasOlderMessagesLoading(root) &&
-            waitTries < 10
+            waitTries < 40
           ) {
-            await sleep(120);
+            lastProgressAt = Date.now();
+            exportState.collectedCount = countPotentialMessages(root);
+            await sleep(150);
             waitTries++;
           }
 
           const firstSig = getQuickTopSignature(root);
           const curHeight = scroller.scrollHeight;
-          exportState.collectedCount = countPotentialMessages(root);
+          const curMsgCount = countPotentialMessages(root);
+          const loadingNow = hasOlderMessagesLoading(root);
+          exportState.collectedCount = curMsgCount;
 
-          if (origTop > 40 && scroller.scrollTop > origTop - 10) {
-            immobilityTicks++;
-            if (immobilityTicks >= 2) break;
-          } else {
+          const grew =
+            curHeight !== lastScrollHeight ||
+            firstSig !== lastFirstSig ||
+            curMsgCount !== lastMsgCount;
+
+          if (grew || loadingNow) {
+            if (grew) sawHistoryGrowth = true;
+            lastProgressAt = Date.now();
+            stableTopTicks = 0;
             immobilityTicks = 0;
-          }
-
-          if (
-            scroller.scrollTop <= 4 &&
-            curHeight === lastScrollHeight &&
-            firstSig === lastFirstSig &&
-            !hasOlderMessagesLoading(root)
-          ) {
+          } else if (origTop > 40 && scroller.scrollTop >= origTop - 5) {
+            immobilityTicks++;
+            if (immobilityTicks >= 3) break;
+          } else if (scroller.scrollTop <= 5) {
+            immobilityTicks = 0;
             stableTopTicks++;
-            if (stableTopTicks >= 2) break;
+            const requiredStable = sawHistoryGrowth ? 5 : 3;
+            if (stableTopTicks >= requiredStable) break;
           } else {
             stableTopTicks = 0;
           }
 
           lastScrollHeight = curHeight;
           lastFirstSig = firstSig;
+          lastMsgCount = curMsgCount;
         }
 
         stillLoadingOlder = hasOlderMessagesLoading(root);
@@ -1090,12 +1122,12 @@
         let prevScrollTop = -1;
         let stuckTicks = 0;
 
-        for (let iter = 0; iter < 600; iter++) {
+        for (let iter = 0; iter < 800; iter++) {
           if (exportState.cancelRequested) break;
 
           scroller.scrollTop = pos;
           await nextFrame(35);
-          await sleep(55);
+          await sleep(70);
 
           if (hasVisibleUnrenderedCode(root)) {
             await sleep(90);
@@ -1113,10 +1145,19 @@
             : 100;
 
           if (atBottom) {
+            await sleep(140);
+            const finalMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            if (finalMax > maxScroll + 40 && !exportState.cancelRequested) {
+              pos = Math.min(finalMax, scroller.scrollTop + Math.max(320, Math.floor(scroller.clientHeight * 0.8)));
+              prevScrollTop = scroller.scrollTop;
+              continue;
+            }
+            collectSnapshotInto(root, collected, indexByKey, true, 0);
+            exportState.collectedCount = collected.length;
             break;
           }
 
-          const stepPx = Math.max(320, Math.floor(scroller.clientHeight * 0.85));
+          const stepPx = Math.max(300, Math.floor(scroller.clientHeight * 0.8));
           if (Math.abs(scroller.scrollTop - prevScrollTop) < 5) {
             stuckTicks++;
             if (stuckTicks >= 3) break;
@@ -1150,6 +1191,9 @@
       const remainingUnrendered = finalRecords.reduce((acc, r) => acc + r.unrenderedCount, 0);
 
       const reasons = [];
+      if (exportState.cancelRequested) {
+        reasons.push("export was stopped early by user");
+      }
       if (stillLoadingOlder) {
         reasons.push("older messages were still loading at the top");
       }
@@ -1180,6 +1224,7 @@
         totalCount: messages.length,
         userCount,
         assistantCount,
+        cancelled: Boolean(exportState.cancelRequested),
         partialLoaded: reasons.length > 0,
         partialNote: reasons.length
           ? "Only currently available messages were exported (" + reasons.join("; ") + ")."

@@ -7,7 +7,7 @@
   const statusEl = document.getElementById("status-msg");
   const warningEl = document.getElementById("warning-msg");
 
-  const EXPECTED_VERSION = 9;
+  const EXPECTED_VERSION = 10;
   const PRINT_STORAGE_KEY = "chatgptExporterPrintPayload";
 
   const FORMAT_LABELS = {
@@ -273,7 +273,9 @@
   }
 
   async function completeAction(data) {
-    cachedExportData = data;
+    if (!data.cancelled) {
+      cachedExportData = data;
+    }
     updateSummaryUI(data);
 
     const selectedFormat = formatSelect.value;
