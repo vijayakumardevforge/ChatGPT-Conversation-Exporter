@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChatGPT Conversation Exporter</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="card">
+    <header class="header">
+      <div class="badge" aria-hidden="true">TXT</div>
+      <div>
+        <h1 class="app-title">ChatGPT Conversation Exporter</h1>
+        <p class="subtitle">Read-only local DOM export</p>
+      </div>
+    </header>
+
+    <section class="info-box" aria-label="Conversation info">
+      <div class="info-row">
+        <span class="label">Conversation</span>
+        <span id="conv-title" class="value" title="">Checking active tab...</span>
+      </div>
+      <div class="info-row">
+        <span class="label">Messages</span>
+        <span id="msg-count" class="value muted">—</span>
+      </div>
+    </section>
+
+    <button id="export-btn" class="export-btn" type="button" disabled>
+      Export Chat as TXT
+    </button>
+
+    <p id="status-msg" class="status hidden" role="status" aria-live="polite"></p>
+    <p id="warning-msg" class="warning hidden" role="note"></p>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>
