@@ -7,7 +7,7 @@
     }
   }
 
-  const EXTRACTOR_VERSION = 10;
+  const EXTRACTOR_VERSION = 11;
   const CONVERSATION_PATH_RE = /^\/(c|share)\/[^/]+/;
 
   const exportState = {
@@ -178,7 +178,7 @@
       return "`" + (el.textContent || "") + "`";
     }
     if (tag === "a") {
-      const text = (el.innerText || el.textContent || "").trim();
+      const text = (el.textContent || "").trim();
       const href = el.getAttribute("href") || "";
       if (href && /^https?:/i.test(href) && href !== text) {
         return text ? text + " (" + href + ")" : href;
@@ -725,8 +725,12 @@
   }
 
   function findScrollContainer(root) {
+    const sampleMsg =
+      (root && root.querySelector('[data-message-author-role], [data-testid^="conversation-turn-"], article')) ||
+      null;
+
     const candidateSet = new Set();
-    let cur = root;
+    let cur = sampleMsg || root;
     while (cur && cur !== document.documentElement) {
       candidateSet.add(cur);
       cur = cur.parentElement;
@@ -736,16 +740,12 @@
     if (document.body) candidateSet.add(document.body);
 
     if (root) {
-      for (const el of root.querySelectorAll("div, section, main")) {
+      for (const el of root.querySelectorAll(":scope > div, :scope > section, :scope > main, main")) {
         if (!el.closest("nav, aside, form, pre, code")) {
           candidateSet.add(el);
         }
       }
     }
-
-    const sampleMsg =
-      (root && root.querySelector('[data-message-author-role], [data-testid^="conversation-turn-"], article')) ||
-      null;
 
     const scored = [];
     for (const el of candidateSet) {
@@ -796,32 +796,30 @@
 
   function hasOlderMessagesLoading(root) {
     const statusNodes = root.querySelectorAll(
-      '[role="progressbar"], [aria-busy="true"], [role="status"], span, p, div'
+      '[role="progressbar"], [aria-busy="true"], [role="status"], svg.animate-spin, [class*="animate-spin"]'
     );
-    const limit = Math.min(statusNodes.length, 60);
+    const limit = Math.min(statusNodes.length, 40);
     for (let i = 0; i < limit; i++) {
       const el = statusNodes[i];
       if (el.closest("[data-message-author-role]")) continue;
-      if (el.getAttribute("role") === "progressbar" || el.getAttribute("aria-busy") === "true") {
-        const rect = el.getBoundingClientRect();
-        if (rect.top >= -100 && rect.top <= 420) return true;
+      const rect = el.getBoundingClientRect();
+      if (rect.top < -80 || rect.top > 380) continue;
+
+      if (
+        el.getAttribute("role") === "progressbar" ||
+        el.getAttribute("aria-busy") === "true" ||
+        el.tagName.toLowerCase() === "svg" ||
+        (typeof el.className === "string" && el.className.includes("animate-spin"))
+      ) {
+        return true;
       }
-      if (el.children.length > 2) continue;
+
       const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
       if (
         txt.length > 0 &&
         txt.length <= 80 &&
         /loading older|loading earlier|loading previous|loading messages|fetching/i.test(txt)
       ) {
-        return true;
-      }
-    }
-
-    const spinners = root.querySelectorAll('svg.animate-spin, [class*="animate-spin"]');
-    for (const sp of spinners) {
-      if (sp.closest("[data-message-author-role]")) continue;
-      const rect = sp.getBoundingClientRect();
-      if (rect.top >= -40 && rect.top <= 300) {
         return true;
       }
     }
@@ -864,9 +862,15 @@
     return role + "::" + head;
   }
 
-  function collectSnapshotInto(root, collected, indexByKey, atBottom, remainingBelow) {
-    // Fast-path collector: if a message with stable key was already parsed with 0 unrendered code blocks,
-    // skip re-parsing its DOM subtree on overlapping scroll steps.
+  function collectSnapshotInto(
+    root,
+    collected,
+    indexByKey,
+    atBottom,
+    remainingBelow,
+    cleanElSet,
+    ignoreViewportCutoff
+  ) {
     const rawItems = [];
 
     const roleNodes = root.querySelectorAll("[data-message-author-role]");
@@ -892,7 +896,6 @@
           headingsInTurn.some((h) => h.role === "USER") &&
           headingsInTurn.some((h) => h.role === "CHATGPT");
         if (hasBothHeadings) {
-          // Combined turn wrapper: fall back to full extractor for this viewport.
           turnItems.length = 0;
           break;
         }
@@ -908,18 +911,20 @@
       }
     }
 
-    // If Strategy 1/2 fast scan didn't cover both roles, run the full multi-strategy extractor.
     if (
       !(rawItems.some((x) => x.role === "USER") && rawItems.some((x) => x.role === "CHATGPT"))
     ) {
       const snap = extractSnapshotMessages(root);
       for (const rec of snap) {
-        if (!atBottom && remainingBelow > 800 && rec.top > window.innerHeight + 450) {
+        if (!ignoreViewportCutoff && !atBottom && remainingBelow > 800 && rec.top > window.innerHeight + 450) {
           continue;
         }
         if (!indexByKey.has(rec.key)) {
           indexByKey.set(rec.key, collected.length);
           collected.push(rec);
+          if (rec._el && rec.unrenderedCount === 0 && cleanElSet) {
+            cleanElSet.add(rec._el);
+          }
         } else {
           const idx = indexByKey.get(rec.key);
           const existing = collected[idx];
@@ -929,6 +934,9 @@
               rec.content.length > existing.content.length)
           ) {
             collected[idx] = rec;
+            if (rec._el && rec.unrenderedCount === 0 && cleanElSet) {
+              cleanElSet.add(rec._el);
+            }
           }
         }
       }
@@ -938,19 +946,43 @@
     let prevNorm = "";
     for (const item of rawItems) {
       const { el, role, mode } = item;
-      const rect = el.getBoundingClientRect();
-      const rawNorm = (el.textContent || "").replace(/\s+/g, " ").trim();
-      const fastKey = buildFastKey(el, role, rawNorm, prevNorm);
-      prevNorm = rawNorm;
 
-      if (!atBottom && remainingBelow > 800 && rect.top > window.innerHeight + 450) {
+      // O(1) skip before touching layout or .textContent for already cleanly parsed elements.
+      if (cleanElSet && cleanElSet.has(el)) {
         continue;
       }
 
-      if (indexByKey.has(fastKey)) {
-        const existing = collected[indexByKey.get(fastKey)];
-        if (existing.unrenderedCount === 0) {
+      const stableId = getMessageStableId(el);
+      if (stableId) {
+        const stableKey = role + "::" + stableId;
+        if (indexByKey.has(stableKey)) {
+          const existing = collected[indexByKey.get(stableKey)];
+          if (existing.unrenderedCount === 0) {
+            if (cleanElSet) cleanElSet.add(el);
+            continue;
+          }
+        }
+      }
+
+      let topPos = 0;
+      if (!ignoreViewportCutoff && !atBottom && remainingBelow > 800) {
+        topPos = el.getBoundingClientRect().top;
+        if (topPos > window.innerHeight + 450) {
           continue;
+        }
+      }
+
+      let fastKey = stableId ? role + "::" + stableId : "";
+      if (!fastKey) {
+        const rawNorm = (el.textContent || "").replace(/\s+/g, " ").trim();
+        fastKey = buildFastKey(el, role, rawNorm, prevNorm);
+        prevNorm = rawNorm;
+        if (indexByKey.has(fastKey)) {
+          const existing = collected[indexByKey.get(fastKey)];
+          if (existing.unrenderedCount === 0) {
+            if (cleanElSet) cleanElSet.add(el);
+            continue;
+          }
         }
       }
 
@@ -976,8 +1008,9 @@
       const rec = {
         key: fastKey,
         role,
+        mode,
         content: text,
-        top: rect.top,
+        top: topPos,
         unrenderedCount: localStats.unrenderedCodeBlocks,
         _el: el
       };
@@ -996,7 +1029,36 @@
           collected[idx] = rec;
         }
       }
+
+      if (localStats.unrenderedCodeBlocks === 0 && cleanElSet) {
+        cleanElSet.add(el);
+      }
     }
+  }
+
+  function hasUnseenDomNodes(root, cleanElSet, seenFallbackKeys) {
+    const nodes = root.querySelectorAll("[data-message-author-role]");
+    if (nodes.length > 0) {
+      for (const el of nodes) {
+        if (!cleanElSet.has(el)) {
+          const id = getMessageStableId(el);
+          if (!id || !seenFallbackKeys.has(id)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    const turns = root.querySelectorAll('[data-testid^="conversation-turn-"], article');
+    for (const el of turns) {
+      if (!cleanElSet.has(el)) {
+        const id = getMessageStableId(el);
+        if (!id || !seenFallbackKeys.has(id)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   async function runFullConversationExport() {
@@ -1040,7 +1102,11 @@
 
         // Phase 1: Scroll to the top and keep waiting as long as older history chunks load.
         exportState.phase = "loading_history";
-        exportState.collectedCount = countPotentialMessages(root);
+        const fastCount = () => {
+          const r = root.querySelectorAll("[data-message-author-role]").length;
+          return r > 0 ? r : countPotentialMessages(root);
+        };
+        exportState.collectedCount = fastCount();
 
         let stableTopTicks = 0;
         let sawHistoryGrowth = false;
@@ -1059,12 +1125,11 @@
           if (scroller.scrollTop <= 2 && step > 0) {
             scroller.scrollTop = 60;
             scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-            await sleep(20);
+            await sleep(15);
           }
           scroller.scrollTop = 0;
           scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-          await nextFrame(35);
-          await sleep(240);
+          await sleep(165);
 
           let waitTries = 0;
           while (
@@ -1073,14 +1138,13 @@
             waitTries < 40
           ) {
             lastProgressAt = Date.now();
-            exportState.collectedCount = countPotentialMessages(root);
-            await sleep(150);
+            await sleep(140);
             waitTries++;
           }
 
           const firstSig = getQuickTopSignature(root);
           const curHeight = scroller.scrollHeight;
-          const curMsgCount = countPotentialMessages(root);
+          const curMsgCount = fastCount();
           const loadingNow = hasOlderMessagesLoading(root);
           exportState.collectedCount = curMsgCount;
 
@@ -1100,7 +1164,7 @@
           } else if (scroller.scrollTop <= 5) {
             immobilityTicks = 0;
             stableTopTicks++;
-            const requiredStable = sawHistoryGrowth ? 5 : 3;
+            const requiredStable = sawHistoryGrowth ? 4 : 2;
             if (stableTopTicks >= requiredStable) break;
           } else {
             stableTopTicks = 0;
@@ -1113,60 +1177,134 @@
 
         stillLoadingOlder = hasOlderMessagesLoading(root);
 
-        // Phase 2: Fast overlapping scroll pass from top to bottom with DOM skip-cache.
+        // Phase 2: Instant full-DOM extraction first, then targeted code/virtualization handling.
         exportState.phase = "collecting";
         const collected = [];
         const indexByKey = new Map();
+        const cleanElSet = new WeakSet();
 
-        let pos = 0;
-        let prevScrollTop = -1;
-        let stuckTicks = 0;
+        scroller.scrollTop = 0;
+        await nextFrame(25);
 
-        for (let iter = 0; iter < 800; iter++) {
-          if (exportState.cancelRequested) break;
+        collectSnapshotInto(root, collected, indexByKey, true, 0, cleanElSet, true);
+        exportState.collectedCount = collected.length;
+        exportState.percent = 35;
 
-          scroller.scrollTop = pos;
-          await nextFrame(35);
-          await sleep(70);
-
-          if (hasVisibleUnrenderedCode(root)) {
-            await sleep(90);
+        const seenStableIds = new Set();
+        for (const rec of collected) {
+          if (rec._el) {
+            const sid = getMessageStableId(rec._el);
+            if (sid) seenStableIds.add(sid);
           }
+        }
 
-          const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-          const atBottom = scroller.scrollTop >= maxScroll - 30;
-          const remainingBelow = maxScroll - scroller.scrollTop;
-
-          collectSnapshotInto(root, collected, indexByKey, atBottom, remainingBelow);
-
-          exportState.collectedCount = collected.length;
-          exportState.percent = maxScroll > 0
-            ? Math.min(99, Math.round((scroller.scrollTop / maxScroll) * 100))
-            : 100;
-
-          if (atBottom) {
-            await sleep(140);
-            const finalMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-            if (finalMax > maxScroll + 40 && !exportState.cancelRequested) {
-              pos = Math.min(finalMax, scroller.scrollTop + Math.max(320, Math.floor(scroller.clientHeight * 0.8)));
-              prevScrollTop = scroller.scrollTop;
-              continue;
+        // Quick 3-point probe to check if ChatGPT virtualizes off-screen turns or already has everything in DOM.
+        const probeMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        let isVirtualized = false;
+        if (probeMax > scroller.clientHeight && collected.length > 0 && !exportState.cancelRequested) {
+          for (const ratio of [0.33, 0.66, 1]) {
+            if (exportState.cancelRequested) break;
+            scroller.scrollTop = Math.round(probeMax * ratio);
+            await sleep(35);
+            if (hasUnseenDomNodes(root, cleanElSet, seenStableIds)) {
+              isVirtualized = true;
+              break;
             }
-            collectSnapshotInto(root, collected, indexByKey, true, 0);
-            exportState.collectedCount = collected.length;
-            break;
+          }
+        }
+
+        if (!isVirtualized && collected.length > 0) {
+          // Fast path: all messages already in DOM; only scroll to unrendered code blocks if any exist.
+          const unrenderedIndices = [];
+          for (let idx = 0; idx < collected.length; idx++) {
+            if (collected[idx].unrenderedCount > 0 && collected[idx]._el) {
+              unrenderedIndices.push(idx);
+            }
           }
 
-          const stepPx = Math.max(300, Math.floor(scroller.clientHeight * 0.8));
-          if (Math.abs(scroller.scrollTop - prevScrollTop) < 5) {
-            stuckTicks++;
-            if (stuckTicks >= 3) break;
-            pos = Math.min(maxScroll, pos + stepPx);
-          } else {
-            stuckTicks = 0;
-            pos = Math.min(maxScroll, scroller.scrollTop + stepPx);
+          for (let j = 0; j < unrenderedIndices.length; j++) {
+            if (exportState.cancelRequested) break;
+            const idx = unrenderedIndices[j];
+            const rec = collected[idx];
+            exportState.percent = 40 + Math.round(((j + 1) / unrenderedIndices.length) * 58);
+
+            try {
+              rec._el.scrollIntoView({ block: "center" });
+            } catch {
+              // Ignore detached element edge case.
+            }
+            await sleep(55);
+            if (hasVisibleUnrenderedCode(root)) {
+              await sleep(75);
+            }
+
+            const localStats = { unrenderedCodeBlocks: 0 };
+            const refreshed = extractChildrenBlocks(rec._el, 0, localStats).trim();
+            if (
+              refreshed &&
+              (localStats.unrenderedCodeBlocks < rec.unrenderedCount ||
+                (localStats.unrenderedCodeBlocks === rec.unrenderedCount &&
+                  refreshed.length > rec.content.length))
+            ) {
+              collected[idx] = {
+                ...rec,
+                content: refreshed,
+                unrenderedCount: localStats.unrenderedCodeBlocks
+              };
+            }
           }
-          prevScrollTop = scroller.scrollTop;
+        } else {
+          // Virtualized fallback: ordered overlapping top-to-bottom sweep with O(1) WeakSet cache.
+          let pos = 0;
+          let prevScrollTop = -1;
+          let stuckTicks = 0;
+
+          for (let iter = 0; iter < 800; iter++) {
+            if (exportState.cancelRequested) break;
+
+            scroller.scrollTop = pos;
+            await nextFrame(25);
+            await sleep(35);
+
+            if (hasVisibleUnrenderedCode(root)) {
+              await sleep(65);
+            }
+
+            const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            const atBottom = scroller.scrollTop >= maxScroll - 30;
+            const remainingBelow = maxScroll - scroller.scrollTop;
+
+            collectSnapshotInto(root, collected, indexByKey, atBottom, remainingBelow, cleanElSet, false);
+
+            exportState.collectedCount = collected.length;
+            exportState.percent = maxScroll > 0
+              ? Math.min(99, Math.round((scroller.scrollTop / maxScroll) * 100))
+              : 100;
+
+            if (atBottom) {
+              await sleep(100);
+              const finalMax = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+              if (finalMax > maxScroll + 40 && !exportState.cancelRequested) {
+                pos = Math.min(finalMax, scroller.scrollTop + Math.max(320, Math.floor(scroller.clientHeight * 0.9)));
+                prevScrollTop = scroller.scrollTop;
+                continue;
+              }
+              collectSnapshotInto(root, collected, indexByKey, true, 0, cleanElSet, false);
+              exportState.collectedCount = collected.length;
+              break;
+            }
+
+            const stepPx = Math.max(360, Math.floor(scroller.clientHeight * 0.9));
+            if (Math.abs(scroller.scrollTop - prevScrollTop) < 5) {
+              stuckTicks++;
+              if (stuckTicks >= 3) break;
+              pos = Math.min(maxScroll, pos + stepPx);
+            } else {
+              stuckTicks = 0;
+              pos = Math.min(maxScroll, scroller.scrollTop + stepPx);
+            }
+            prevScrollTop = scroller.scrollTop;
+          }
         }
 
         scroller.scrollTop = origTop;

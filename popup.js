@@ -7,7 +7,7 @@
   const statusEl = document.getElementById("status-msg");
   const warningEl = document.getElementById("warning-msg");
 
-  const EXPECTED_VERSION = 10;
+  const EXPECTED_VERSION = 11;
   const PRINT_STORAGE_KEY = "chatgptExporterPrintPayload";
 
   const FORMAT_LABELS = {
