@@ -4,6 +4,8 @@ A lightweight Chrome Extension (Manifest V3) built with vanilla HTML, CSS, and J
 
 ## Features
 
+- **In-page Export button next to `Think`:** Shows an **Export** pill button directly inside ChatGPT's prompt bar (to the left of the **Think** button) that opens the same clean popup card inline.
+- **Seamless background progress:** Closing either popup does not stop a running export — the inline button continues showing live progress, finishes automatically in the background, and reopening either popup picks up the live progress or completed result.
 - **Multiple clean export formats:**
   - **Plain Text (`.txt`)**: Readable transcript with `USER:` / `CHATGPT:` sections.
   - **Markdown (`.md`)**: Headings, bullet lists, tables, blockquotes, and fenced code blocks preserved cleanly.
@@ -19,6 +21,7 @@ A lightweight Chrome Extension (Manifest V3) built with vanilla HTML, CSS, and J
 ```text
 chatgpt-exporter/
 ├── manifest.json   # Chrome Extension Manifest V3 configuration
+├── background.js   # Service worker for background downloads and PDF print tabs
 ├── popup.html      # Compact extension popup UI
 ├── popup.css       # Popup styling
 ├── popup.js        # Tab inspection, progress polling, format builders, copy & download
@@ -43,10 +46,10 @@ chatgpt-exporter/
 ## How to Use
 
 1. Open any ChatGPT conversation on `chatgpt.com` (`/c/...` or `/share/...`).
-2. Click the **ChatGPT Conversation Exporter** icon in the Chrome toolbar.
+2. Click either the **Export** button inside ChatGPT's input bar (to the left of **Think**) or the **ChatGPT Conversation Exporter** icon in the Chrome toolbar.
 3. Choose a format (`Plain Text (.txt)`, `Markdown (.md)`, `JSON (.json)`, or `PDF (Save as PDF)`).
 4. Click **Export ...** to download (or open the Save as PDF dialog), or click **Copy** to copy the formatted chat to your clipboard.
-5. Keep the popup open until scanning finishes; once collected, switching formats or clicking **Copy** runs instantly from the open popup session cache.
+5. You can close the popup while scanning — click the button or toolbar icon again anytime to see live progress or click **Stop**; exports complete automatically when done.
 
 ## Privacy & Limitations
 

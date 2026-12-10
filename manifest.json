@@ -2,12 +2,15 @@
   "manifest_version": 3,
   "name": "ChatGPT Conversation Exporter",
   "version": "1.0.0",
-  "description": "Export your currently open ChatGPT conversation to a clean plain text (.txt) file with one click.",
+  "description": "Export your currently open ChatGPT conversation to .txt, .md, .json, or .pdf with one click.",
   "permissions": [
     "activeTab",
     "downloads",
     "scripting"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_title": "ChatGPT Conversation Exporter",
     "default_popup": "popup.html"
@@ -15,8 +18,7 @@
   "content_scripts": [
     {
       "matches": [
-        "https://chatgpt.com/c/*",
-        "https://chatgpt.com/share/*"
+        "https://chatgpt.com/*"
       ],
       "js": [
         "content.js"

@@ -1,4 +1,11 @@
 (() => {
+  if (window.__chatgptExporterCleanup) {
+    try {
+      window.__chatgptExporterCleanup();
+    } catch {
+      // Ignore cleanup errors from prior injection.
+    }
+  }
   if (window.__chatgptExporterListener) {
     try {
       chrome.runtime.onMessage.removeListener(window.__chatgptExporterListener);
@@ -7,7 +14,7 @@
     }
   }
 
-  const EXTRACTOR_VERSION = 11;
+  const EXTRACTOR_VERSION = 12;
   const CONVERSATION_PATH_RE = /^\/(c|share)\/[^/]+/;
 
   const exportState = {
@@ -18,9 +25,28 @@
     collectedCount: 0,
     historyStep: 0,
     startedAt: 0,
+    sourceUrl: "",
+    activeJob: null,
+    delivered: false,
+    deliveryMessage: "",
+    deliveryError: "",
     result: null,
     error: ""
   };
+
+  let lastKnownUrl = window.location.href;
+  let lastCachedTabContent = null;
+  const uiListeners = new Set();
+
+  function notifyUiUpdate() {
+    for (const fn of uiListeners) {
+      try {
+        fn();
+      } catch {
+        // Ignore UI update listener errors.
+      }
+    }
+  }
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1063,6 +1089,7 @@
 
   async function runFullConversationExport() {
     if (exportState.running) return;
+    const origUrl = window.location.href;
     exportState.running = true;
     exportState.cancelRequested = false;
     exportState.phase = "starting";
@@ -1070,8 +1097,13 @@
     exportState.collectedCount = 0;
     exportState.historyStep = 0;
     exportState.startedAt = Date.now();
+    exportState.sourceUrl = origUrl;
+    exportState.delivered = false;
+    exportState.deliveryMessage = "";
+    exportState.deliveryError = "";
     exportState.result = null;
     exportState.error = "";
+    notifyUiUpdate();
 
     try {
       if (!isConversationPage()) {
@@ -1107,6 +1139,7 @@
           return r > 0 ? r : countPotentialMessages(root);
         };
         exportState.collectedCount = fastCount();
+        notifyUiUpdate();
 
         let stableTopTicks = 0;
         let sawHistoryGrowth = false;
@@ -1121,6 +1154,7 @@
           if (Date.now() - lastProgressAt > 12000) break;
 
           exportState.historyStep = step + 1;
+          notifyUiUpdate();
 
           if (scroller.scrollTop <= 2 && step > 0) {
             scroller.scrollTop = 60;
@@ -1179,6 +1213,7 @@
 
         // Phase 2: Instant full-DOM extraction first, then targeted code/virtualization handling.
         exportState.phase = "collecting";
+        notifyUiUpdate();
         const collected = [];
         const indexByKey = new Map();
         const cleanElSet = new WeakSet();
@@ -1227,6 +1262,7 @@
             const idx = unrenderedIndices[j];
             const rec = collected[idx];
             exportState.percent = 40 + Math.round(((j + 1) / unrenderedIndices.length) * 58);
+            notifyUiUpdate();
 
             try {
               rec._el.scrollIntoView({ block: "center" });
@@ -1280,6 +1316,7 @@
             exportState.percent = maxScroll > 0
               ? Math.min(99, Math.round((scroller.scrollTop / maxScroll) * 100))
               : 100;
+            notifyUiUpdate();
 
             if (atBottom) {
               await sleep(100);
@@ -1309,6 +1346,10 @@
 
         scroller.scrollTop = origTop;
         finalRecords = collected.length > 0 ? collected : extractSnapshotMessages(root);
+      }
+
+      if (origUrl !== window.location.href) {
+        lastKnownUrl = window.location.href;
       }
 
       if (!finalRecords.length) {
@@ -1353,6 +1394,7 @@
       exportState.percent = 100;
       exportState.collectedCount = messages.length;
       exportState.phase = "done";
+      exportState.sourceUrl = window.location.href;
       exportState.result = {
         ok: true,
         extractorVersion: EXTRACTOR_VERSION,
@@ -1368,12 +1410,17 @@
           ? "Only currently available messages were exported (" + reasons.join("; ") + ")."
           : ""
       };
+      if (!exportState.result.cancelled) {
+        lastCachedTabContent = exportState.result;
+      }
     } catch (err) {
       exportState.phase = "error";
       exportState.error =
         err && err.message ? err.message : "Unexpected error while reading the conversation.";
     } finally {
       exportState.running = false;
+      notifyUiUpdate();
+      scheduleBackgroundDeliveryIfNeeded();
     }
   }
 
@@ -1406,16 +1453,293 @@
     };
   }
 
+  function resetStateIfNavigated() {
+    if (exportState.running) return;
+    if (window.location.href !== lastKnownUrl) {
+      lastKnownUrl = window.location.href;
+      lastCachedTabContent = null;
+      if (exportState.sourceUrl && exportState.sourceUrl !== window.location.href) {
+        exportState.phase = "idle";
+        exportState.percent = 0;
+        exportState.collectedCount = 0;
+        exportState.historyStep = 0;
+        exportState.startedAt = 0;
+        exportState.activeJob = null;
+        exportState.delivered = false;
+        exportState.deliveryMessage = "";
+        exportState.deliveryError = "";
+        exportState.result = null;
+        exportState.error = "";
+      }
+    }
+  }
+
+  function sanitizeFilenameLocal(rawTitle, ext) {
+    let cleaned = (rawTitle || "")
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[.\s]+|[.\s]+$/g, "");
+    if (!cleaned) cleaned = "ChatGPT_Conversation";
+    if (cleaned.length > 100) cleaned = cleaned.slice(0, 100).trim();
+    return cleaned + "." + ext;
+  }
+
+  function formatExportDateLocal(date) {
+    return date.toLocaleString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit"
+    });
+  }
+
+  function buildTxtLocal(data) {
+    const lines = [
+      "CHATGPT CONVERSATION EXPORT",
+      "",
+      "Title: " + data.title,
+      "Export Date: " + formatExportDateLocal(new Date())
+    ];
+    if (data.partialLoaded && data.partialNote) {
+      lines.push("Note: " + data.partialNote);
+    }
+    lines.push("", "----------------------------------------");
+    for (const msg of data.messages) {
+      lines.push("", msg.role + ":", msg.content, "", "----------------------------------------");
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  function buildMarkdownLocal(data) {
+    const lines = [
+      "# " + data.title,
+      "",
+      "- **Exported:** " + formatExportDateLocal(new Date()),
+      "- **Messages:** " +
+        data.totalCount +
+        " (" +
+        data.userCount +
+        " user, " +
+        data.assistantCount +
+        " ChatGPT)"
+    ];
+    if (data.sourceUrl) lines.push("- **Source:** " + data.sourceUrl);
+    if (data.partialLoaded && data.partialNote) {
+      lines.push("", "> **Note:** " + data.partialNote);
+    }
+    lines.push("", "---");
+    for (const msg of data.messages) {
+      lines.push("", msg.role === "USER" ? "## User" : "## ChatGPT", "", msg.content, "", "---");
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  function buildJsonLocal(data) {
+    return (
+      JSON.stringify(
+        {
+          title: data.title,
+          exportedAt: new Date().toISOString(),
+          sourceUrl: data.sourceUrl || null,
+          totalCount: data.totalCount,
+          userCount: data.userCount,
+          assistantCount: data.assistantCount,
+          partialLoaded: Boolean(data.partialLoaded),
+          partialNote: data.partialNote || "",
+          messages: data.messages
+        },
+        null,
+        2
+      ) + "\n"
+    );
+  }
+
+  function formatContentLocal(data, fmt) {
+    if (fmt === "md") return buildMarkdownLocal(data);
+    if (fmt === "json") return buildJsonLocal(data);
+    return buildTxtLocal(data);
+  }
+
+  function textToBase64Url(text, mimeType) {
+    const bytes = new TextEncoder().encode(text);
+    const chunkSize = 0x8000;
+    const chunks = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize)));
+    }
+    return "data:" + mimeType + ";base64," + btoa(chunks.join(""));
+  }
+
+  function triggerBlobDownloadFallback(filename, text, mimeType) {
+    const blob = new Blob([text], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 5000);
+  }
+
+  async function deliverJobInContent(data, job) {
+    if (!data || !job || exportState.delivered) return;
+
+    const fmt = job.format || "txt";
+    const mode = job.mode || "download";
+    exportState.deliveryError = "";
+
+    try {
+      if (mode === "copy") {
+        const copyFmt = fmt === "pdf" ? "md" : fmt;
+        const content = formatContentLocal(data, copyFmt);
+        await navigator.clipboard.writeText(content);
+        exportState.delivered = true;
+        exportState.deliveryMessage =
+          "Copied " +
+          data.totalCount +
+          " messages as " +
+          copyFmt.toUpperCase() +
+          (fmt === "pdf" ? " (Markdown)" : "") +
+          "!";
+        notifyUiUpdate();
+        return;
+      }
+
+      if (fmt === "pdf") {
+        const res = await chrome.runtime.sendMessage({ action: "openPrintView" });
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) || "Could not open PDF print tab.");
+        }
+        exportState.delivered = true;
+        exportState.deliveryMessage =
+          "Opened printable PDF view for " + data.totalCount + " messages.";
+        notifyUiUpdate();
+        return;
+      }
+
+      const mimeMap = {
+        txt: "text/plain;charset=utf-8",
+        md: "text/markdown;charset=utf-8",
+        json: "application/json;charset=utf-8"
+      };
+      const mimeType = mimeMap[fmt] || mimeMap.txt;
+      const filename = sanitizeFilenameLocal(data.title, fmt);
+      const content = formatContentLocal(data, fmt);
+
+      let downloadedViaBg = false;
+      if (content.length < 15000000) {
+        try {
+          const dataUrl = textToBase64Url(content, mimeType);
+          const bgRes = await chrome.runtime.sendMessage({
+            action: "downloadDataUrl",
+            url: dataUrl,
+            filename
+          });
+          if (bgRes && bgRes.ok) downloadedViaBg = true;
+        } catch {
+          downloadedViaBg = false;
+        }
+      }
+
+      if (!downloadedViaBg) {
+        triggerBlobDownloadFallback(filename, content, mimeType);
+      }
+
+      exportState.delivered = true;
+      exportState.deliveryMessage =
+        (data.partialLoaded ? "Exported " : "Exported full chat (") +
+        data.totalCount +
+        (data.partialLoaded ? " messages" : " messages)") +
+        ' to "' +
+        filename +
+        '".';
+      notifyUiUpdate();
+    } catch (err) {
+      exportState.deliveryError =
+        err && err.message ? err.message : "Could not finish export delivery.";
+      notifyUiUpdate();
+    }
+  }
+
+  function scheduleBackgroundDeliveryIfNeeded() {
+    if (exportState.phase !== "done" || !exportState.result || exportState.delivered) {
+      return;
+    }
+    const job = exportState.activeJob;
+    if (!job) return;
+
+    if (job.source === "inline") {
+      deliverJobInContent(exportState.result, job);
+      return;
+    }
+
+    setTimeout(() => {
+      if (
+        exportState.phase === "done" &&
+        exportState.result &&
+        !exportState.delivered &&
+        exportState.activeJob === job
+      ) {
+        deliverJobInContent(exportState.result, job);
+      }
+    }, 700);
+  }
+
+  function startExportWithJob(job) {
+    exportState.activeJob = {
+      mode: job && job.mode ? job.mode : "download",
+      format: job && job.format ? job.format : "txt",
+      source: job && job.source ? job.source : "toolbar"
+    };
+    exportState.delivered = false;
+    exportState.deliveryMessage = "";
+    exportState.deliveryError = "";
+
+    if (
+      !exportState.running &&
+      lastCachedTabContent &&
+      exportState.sourceUrl === window.location.href &&
+      job &&
+      job.useCache !== false
+    ) {
+      exportState.phase = "done";
+      exportState.percent = 100;
+      exportState.collectedCount = lastCachedTabContent.totalCount;
+      exportState.result = lastCachedTabContent;
+      exportState.error = "";
+      notifyUiUpdate();
+      if (exportState.activeJob.source === "inline") {
+        deliverJobInContent(lastCachedTabContent, exportState.activeJob);
+      }
+      return;
+    }
+
+    if (!exportState.running) {
+      runFullConversationExport();
+    }
+  }
+
   window.__chatgptExporterListener = (request, _sender, sendResponse) => {
     try {
       if (!request || !request.action) return;
+      resetStateIfNavigated();
 
       if (request.action === "inspect") {
         sendResponse(inspectConversation());
       } else if (request.action === "startExport") {
-        if (!exportState.running) {
-          runFullConversationExport();
-        }
+        startExportWithJob({
+          mode: request.mode || "download",
+          format: request.format || "txt",
+          source: request.source || "toolbar",
+          useCache: false
+        });
         sendResponse({
           ok: true,
           extractorVersion: EXTRACTOR_VERSION,
@@ -1430,6 +1754,11 @@
           running: exportState.running,
           phase: exportState.phase
         });
+      } else if (request.action === "markDelivered") {
+        exportState.delivered = true;
+        if (request.message) exportState.deliveryMessage = request.message;
+        notifyUiUpdate();
+        sendResponse({ ok: true, extractorVersion: EXTRACTOR_VERSION });
       } else if (request.action === "getExportStatus") {
         sendResponse({
           ok: true,
@@ -1440,11 +1769,14 @@
           collectedCount: exportState.collectedCount,
           historyStep: exportState.historyStep,
           elapsedMs: exportState.startedAt ? Date.now() - exportState.startedAt : 0,
+          activeJob: exportState.activeJob,
+          delivered: exportState.delivered,
+          deliveryMessage: exportState.deliveryMessage,
+          deliveryError: exportState.deliveryError,
           result: exportState.result,
           error: exportState.error
         });
       } else if (request.action === "export") {
-        // Direct synchronous fallback for currently rendered DOM if ever called directly.
         const root = findConversationRoot();
         const recs = root ? extractSnapshotMessages(root) : [];
         sendResponse({
@@ -1470,4 +1802,701 @@
   };
 
   chrome.runtime.onMessage.addListener(window.__chatgptExporterListener);
+
+  // ---------------- Inline Composer Button (left of Think) + Shadow DOM Popover ----------------
+
+  const INLINE_HOST_ID = "cgpt-exporter-inline-btn-host";
+  const POPOVER_HOST_ID = "cgpt-exporter-popover-host";
+
+  const FORMAT_LABELS_LOCAL = {
+    txt: "Export TXT",
+    md: "Export MD",
+    json: "Export JSON",
+    pdf: "Export PDF"
+  };
+
+  let inlineHost = null;
+  let inlineBtn = null;
+  let inlineDot = null;
+  let inlineLabel = null;
+  let popoverHost = null;
+  let popoverOpen = false;
+  let popEls = null;
+  let uiTicker = null;
+  let domObserver = null;
+  let mountScheduled = false;
+
+  function detectDarkTheme() {
+    if (document.documentElement.classList.contains("dark")) return true;
+    const scheme = (document.documentElement.style.colorScheme || "").toLowerCase();
+    if (scheme === "dark") return true;
+    const bg = getComputedStyle(document.body).backgroundColor || "";
+    const nums = bg.match(/\d+/g);
+    if (nums && nums.length >= 3) {
+      return Number(nums[0]) + Number(nums[1]) + Number(nums[2]) < 380;
+    }
+    return true;
+  }
+
+  function findComposerAnchor() {
+    const input = document.querySelector(
+      'form #prompt-textarea, form textarea, form [contenteditable="true"]'
+    );
+    const form = (input && input.closest("form")) || document.querySelector("main form");
+    if (!form) return null;
+
+    const buttons = Array.from(form.querySelectorAll('button, [role="button"]')).filter(
+      (b) => !b.closest("#" + INLINE_HOST_ID) && !b.closest("#" + POPOVER_HOST_ID)
+    );
+
+    let target = buttons.find((b) => {
+      const txt = (b.textContent || "").replace(/\s+/g, " ").trim().toLowerCase();
+      const aria = (b.getAttribute("aria-label") || "").trim().toLowerCase();
+      return txt === "think" || /^think\b/.test(txt) || /\bthink\b/.test(aria);
+    });
+
+    if (!target) {
+      target = buttons.find((b) => {
+        const testId = (b.getAttribute("data-testid") || "").toLowerCase();
+        const aria = (b.getAttribute("aria-label") || "").toLowerCase();
+        return (
+          testId.includes("speech") ||
+          testId.includes("send-button") ||
+          aria.includes("dictate") ||
+          aria.includes("voice") ||
+          aria.includes("send")
+        );
+      });
+    }
+
+    if (!target || !target.parentElement) return null;
+
+    let slot = target;
+    let parent = target.parentElement;
+    if (
+      parent !== form &&
+      parent.parentElement &&
+      parent.querySelectorAll('button, [role="button"]').length === 1 &&
+      getComputedStyle(parent.parentElement).display.includes("flex")
+    ) {
+      slot = parent;
+      parent = parent.parentElement;
+    }
+
+    return { parent, beforeNode: slot };
+  }
+
+  function ensureInlineButtonHost() {
+    if (!inlineHost) {
+      inlineHost = document.createElement("span");
+      inlineHost.id = INLINE_HOST_ID;
+      inlineHost.style.cssText =
+        "display:inline-flex;align-items:center;flex-shrink:0;margin-right:4px;";
+      const shadow = inlineHost.attachShadow({ mode: "open" });
+
+      const style = document.createElement("style");
+      style.textContent = `
+        :host { display: inline-flex; align-items: center; }
+        .cgpt-exp-trigger {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          height: 32px;
+          padding: 0 10px;
+          border-radius: 9999px;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          font-size: 13px;
+          font-weight: 500;
+          line-height: 1;
+          cursor: pointer;
+          transition: background 0.15s ease, border-color 0.15s ease;
+          border: 1px solid rgba(255, 255, 255, 0.16);
+          background: transparent;
+          color: rgba(255, 255, 255, 0.88);
+          white-space: nowrap;
+        }
+        .cgpt-exp-trigger:hover {
+          background: rgba(255, 255, 255, 0.1);
+        }
+        .cgpt-exp-trigger.light {
+          border-color: rgba(15, 23, 42, 0.16);
+          color: #0f172a;
+        }
+        .cgpt-exp-trigger.light:hover {
+          background: rgba(15, 23, 42, 0.06);
+        }
+        .cgpt-exp-trigger.running {
+          border-color: #10a37f;
+          background: rgba(16, 163, 127, 0.16);
+        }
+        .cgpt-exp-dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 999px;
+          background: #10a37f;
+          display: none;
+          animation: cgptExpPulse 1s infinite ease-in-out;
+        }
+        .cgpt-exp-trigger.running .cgpt-exp-dot {
+          display: inline-block;
+        }
+        @keyframes cgptExpPulse {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          50% { opacity: 0.45; transform: scale(0.8); }
+        }
+        svg {
+          width: 15px;
+          height: 15px;
+          flex-shrink: 0;
+        }
+      `;
+
+      inlineBtn = document.createElement("button");
+      inlineBtn.type = "button";
+      inlineBtn.className = "cgpt-exp-trigger";
+      inlineBtn.title = "Open ChatGPT Conversation Exporter";
+
+      inlineDot = document.createElement("span");
+      inlineDot.className = "cgpt-exp-dot";
+
+      const svgNS = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "2");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      const p1 = document.createElementNS(svgNS, "path");
+      p1.setAttribute("d", "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4");
+      const p2 = document.createElementNS(svgNS, "polyline");
+      p2.setAttribute("points", "7 10 12 15 17 10");
+      const p3 = document.createElementNS(svgNS, "line");
+      p3.setAttribute("x1", "12");
+      p3.setAttribute("y1", "15");
+      p3.setAttribute("x2", "12");
+      p3.setAttribute("y2", "3");
+      svg.append(p1, p2, p3);
+
+      inlineLabel = document.createElement("span");
+      inlineLabel.textContent = "Export";
+
+      inlineBtn.append(inlineDot, svg, inlineLabel);
+      inlineBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        togglePopover();
+      });
+
+      shadow.append(style, inlineBtn);
+    }
+    return inlineHost;
+  }
+
+  function ensurePopoverHost() {
+    if (!popoverHost) {
+      popoverHost = document.createElement("div");
+      popoverHost.id = POPOVER_HOST_ID;
+      popoverHost.style.cssText =
+        "position:fixed;z-index:2147483640;display:none;";
+      const shadow = popoverHost.attachShadow({ mode: "open" });
+
+      const style = document.createElement("style");
+      style.textContent = `
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        .card {
+          width: 320px;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          background: #ffffff;
+          color: #0f172a;
+          border: 1px solid #cbd5e1;
+          border-radius: 12px;
+          padding: 14px;
+          box-shadow: 0 12px 32px rgba(15, 23, 42, 0.24);
+        }
+        .header {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          margin-bottom: 12px;
+        }
+        .badge {
+          width: 34px;
+          height: 34px;
+          border-radius: 8px;
+          background: #10a37f;
+          color: #ffffff;
+          font-size: 11px;
+          font-weight: 700;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          letter-spacing: 0.5px;
+          flex-shrink: 0;
+        }
+        .title-wrap { flex: 1; min-width: 0; }
+        .app-title { font-size: 13.5px; font-weight: 600; line-height: 1.25; color: #0f172a; }
+        .subtitle { font-size: 11px; color: #64748b; margin-top: 2px; }
+        .close-btn {
+          border: none;
+          background: transparent;
+          color: #64748b;
+          font-size: 18px;
+          line-height: 1;
+          width: 24px;
+          height: 24px;
+          border-radius: 6px;
+          cursor: pointer;
+          flex-shrink: 0;
+        }
+        .close-btn:hover { background: #f1f5f9; color: #0f172a; }
+        .info-box {
+          background: #f8fafc;
+          border: 1px solid #e2e8f0;
+          border-radius: 8px;
+          padding: 10px;
+          margin-bottom: 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .info-row {
+          display: flex;
+          justify-content: space-between;
+          align-items: baseline;
+          gap: 10px;
+          font-size: 12px;
+        }
+        .format-row { align-items: center; margin-top: 2px; }
+        .label { color: #64748b; flex-shrink: 0; }
+        .value {
+          font-weight: 500;
+          color: #0f172a;
+          text-align: right;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .muted { color: #64748b; font-weight: 400; }
+        .format-select {
+          border: 1px solid #cbd5e1;
+          border-radius: 6px;
+          background: #ffffff;
+          color: #0f172a;
+          font-size: 12px;
+          font-weight: 500;
+          padding: 4px 8px;
+          cursor: pointer;
+          outline: none;
+        }
+        .format-select:focus { border-color: #10a37f; }
+        .actions { display: flex; gap: 8px; }
+        .export-btn {
+          flex: 1;
+          border: none;
+          border-radius: 8px;
+          padding: 10px 12px;
+          font-size: 13px;
+          font-weight: 600;
+          background: #10a37f;
+          color: #ffffff;
+          cursor: pointer;
+        }
+        .export-btn:hover:not(:disabled) { background: #0d8c6d; }
+        .export-btn:disabled { background: #cbd5e1; color: #475569; cursor: not-allowed; }
+        .copy-btn {
+          border: 1px solid #cbd5e1;
+          border-radius: 8px;
+          padding: 10px 12px;
+          font-size: 13px;
+          font-weight: 600;
+          background: #ffffff;
+          color: #0f172a;
+          cursor: pointer;
+          flex-shrink: 0;
+        }
+        .copy-btn:hover:not(:disabled) { background: #f1f5f9; border-color: #94a3b8; }
+        .copy-btn:disabled { background: #f8fafc; color: #94a3b8; border-color: #e2e8f0; cursor: not-allowed; }
+        .status, .warning {
+          margin-top: 10px;
+          padding: 8px 10px;
+          border-radius: 7px;
+          font-size: 12px;
+          line-height: 1.4;
+          word-break: break-word;
+        }
+        .status.success { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+        .status.error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+        .status.info { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; }
+        .warning { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; }
+        .hidden { display: none; }
+      `;
+
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `
+        <div class="header">
+          <div class="badge" aria-hidden="true">EXP</div>
+          <div class="title-wrap">
+            <div class="app-title">ChatGPT Conversation Exporter</div>
+            <div class="subtitle">Fast local DOM export</div>
+          </div>
+          <button class="close-btn" type="button" aria-label="Close">×</button>
+        </div>
+        <div class="info-box">
+          <div class="info-row">
+            <span class="label">Conversation</span>
+            <span class="value" id="p-title"></span>
+          </div>
+          <div class="info-row">
+            <span class="label">Messages</span>
+            <span class="value muted" id="p-count">—</span>
+          </div>
+          <div class="info-row format-row">
+            <label class="label" for="p-format">Format</label>
+            <select class="format-select" id="p-format">
+              <option value="txt">Plain Text (.txt)</option>
+              <option value="md">Markdown (.md)</option>
+              <option value="json">JSON (.json)</option>
+              <option value="pdf">PDF (Save as PDF)</option>
+            </select>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="export-btn" id="p-export" type="button">Export TXT</button>
+          <button class="copy-btn" id="p-copy" type="button">Copy</button>
+        </div>
+        <p class="status hidden" id="p-status" role="status"></p>
+        <p class="warning hidden" id="p-warning" role="note"></p>
+      `;
+
+      shadow.append(style, card);
+      document.body.appendChild(popoverHost);
+
+      popEls = {
+        closeBtn: shadow.querySelector(".close-btn"),
+        titleEl: shadow.getElementById("p-title"),
+        countEl: shadow.getElementById("p-count"),
+        formatSelect: shadow.getElementById("p-format"),
+        exportBtn: shadow.getElementById("p-export"),
+        copyBtn: shadow.getElementById("p-copy"),
+        statusEl: shadow.getElementById("p-status"),
+        warningEl: shadow.getElementById("p-warning")
+      };
+
+      popEls.closeBtn.addEventListener("click", () => closePopover());
+      popEls.formatSelect.addEventListener("change", () => {
+        if (!exportState.running) {
+          popEls.exportBtn.textContent =
+            FORMAT_LABELS_LOCAL[popEls.formatSelect.value] || "Export TXT";
+        }
+      });
+
+      popEls.exportBtn.addEventListener("click", () => {
+        if (exportState.running) return;
+        startExportWithJob({
+          mode: "download",
+          format: popEls.formatSelect.value,
+          source: "inline",
+          useCache: true
+        });
+        syncInlineAndPopoverUi();
+      });
+
+      popEls.copyBtn.addEventListener("click", () => {
+        if (exportState.running) {
+          exportState.cancelRequested = true;
+          popEls.copyBtn.disabled = true;
+          popEls.copyBtn.textContent = "Stopping...";
+          return;
+        }
+        startExportWithJob({
+          mode: "copy",
+          format: popEls.formatSelect.value,
+          source: "inline",
+          useCache: true
+        });
+        syncInlineAndPopoverUi();
+      });
+    }
+    return popoverHost;
+  }
+
+  function positionPopover() {
+    if (!popoverHost || !inlineBtn || !popoverOpen) return;
+    const rect = inlineBtn.getBoundingClientRect();
+    const popRect = popoverHost.getBoundingClientRect();
+    const width = popRect.width || 320;
+    const height = popRect.height || 260;
+
+    let left = rect.right - width;
+    left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+
+    let top = rect.top - height - 10;
+    if (top < 8) {
+      top = Math.min(window.innerHeight - height - 8, rect.bottom + 10);
+    }
+
+    popoverHost.style.left = Math.round(left) + "px";
+    popoverHost.style.top = Math.round(Math.max(8, top)) + "px";
+  }
+
+  function openPopover() {
+    resetStateIfNavigated();
+    ensurePopoverHost();
+    popoverOpen = true;
+    popoverHost.style.display = "block";
+    if (exportState.activeJob && exportState.activeJob.format && popEls) {
+      popEls.formatSelect.value = exportState.activeJob.format;
+    }
+    syncInlineAndPopoverUi();
+    positionPopover();
+  }
+
+  function closePopover() {
+    popoverOpen = false;
+    if (popoverHost) {
+      popoverHost.style.display = "none";
+    }
+  }
+
+  function togglePopover() {
+    if (popoverOpen) {
+      closePopover();
+    } else {
+      openPopover();
+    }
+  }
+
+  function setPopStatus(text, type) {
+    if (!popEls) return;
+    if (!text) {
+      popEls.statusEl.textContent = "";
+      popEls.statusEl.className = "status hidden";
+      return;
+    }
+    popEls.statusEl.textContent = text;
+    popEls.statusEl.className = "status " + type;
+  }
+
+  function setPopWarning(text) {
+    if (!popEls) return;
+    if (!text) {
+      popEls.warningEl.textContent = "";
+      popEls.warningEl.className = "warning hidden";
+      return;
+    }
+    popEls.warningEl.textContent = text;
+    popEls.warningEl.className = "warning";
+  }
+
+  function syncInlineAndPopoverUi() {
+    resetStateIfNavigated();
+
+    if (inlineBtn && inlineLabel) {
+      const light = !detectDarkTheme();
+      inlineBtn.classList.toggle("light", light);
+      inlineBtn.classList.toggle("running", exportState.running);
+
+      if (exportState.running) {
+        if (exportState.phase === "loading_history") {
+          inlineLabel.textContent =
+            "Loading" + (exportState.collectedCount ? " (" + exportState.collectedCount + ")" : "...");
+        } else if (exportState.phase === "collecting") {
+          inlineLabel.textContent = "Exporting " + exportState.percent + "%";
+        } else {
+          inlineLabel.textContent = "Starting...";
+        }
+      } else {
+        inlineLabel.textContent = "Export";
+      }
+    }
+
+    if (!popoverOpen || !popEls) return;
+
+    const info = inspectConversation();
+    if (!info.ok) {
+      popEls.titleEl.textContent = "Not a ChatGPT conversation";
+      popEls.countEl.textContent = "—";
+      popEls.exportBtn.disabled = true;
+      popEls.copyBtn.disabled = true;
+      popEls.formatSelect.disabled = true;
+      setPopStatus(info.error || "Open a ChatGPT conversation.", "error");
+      setPopWarning("");
+      return;
+    }
+
+    popEls.titleEl.textContent = info.title;
+    popEls.titleEl.title = info.title;
+
+    const secs = Math.max(0, Math.round((exportState.startedAt ? Date.now() - exportState.startedAt : 0) / 1000));
+
+    if (exportState.running) {
+      popEls.formatSelect.disabled = true;
+      popEls.exportBtn.disabled = true;
+      popEls.exportBtn.textContent =
+        exportState.activeJob && exportState.activeJob.mode === "copy"
+          ? "Collecting..."
+          : "Exporting...";
+      popEls.copyBtn.disabled = exportState.cancelRequested;
+      popEls.copyBtn.textContent = exportState.cancelRequested ? "Stopping..." : "Stop";
+
+      if (exportState.phase === "loading_history") {
+        popEls.countEl.textContent = (exportState.collectedCount || info.loadedCount) + " loaded";
+        popEls.countEl.classList.remove("muted");
+        setPopStatus(
+          "Loading history (step " +
+            (exportState.historyStep || 1) +
+            ", " +
+            (exportState.collectedCount || 0) +
+            " msgs, " +
+            secs +
+            "s)...",
+          "info"
+        );
+      } else if (exportState.phase === "collecting") {
+        popEls.countEl.textContent = exportState.collectedCount + " collected";
+        popEls.countEl.classList.remove("muted");
+        setPopStatus(
+          "Collecting chat: " +
+            exportState.percent +
+            "% (" +
+            exportState.collectedCount +
+            " msgs, " +
+            secs +
+            "s)...",
+          "info"
+        );
+      } else {
+        setPopStatus("Starting scan... (" + secs + "s)", "info");
+      }
+      setPopWarning("");
+      positionPopover();
+      return;
+    }
+
+    popEls.formatSelect.disabled = false;
+    popEls.exportBtn.disabled = false;
+    popEls.exportBtn.textContent =
+      FORMAT_LABELS_LOCAL[popEls.formatSelect.value] || "Export TXT";
+    popEls.copyBtn.disabled = false;
+    popEls.copyBtn.textContent = "Copy";
+
+    if (exportState.phase === "done" && exportState.result) {
+      const res = exportState.result;
+      popEls.countEl.textContent =
+        res.totalCount + " (" + res.userCount + " user, " + res.assistantCount + " ChatGPT)";
+      popEls.countEl.classList.remove("muted");
+
+      if (exportState.deliveryError) {
+        setPopStatus(exportState.deliveryError, "error");
+      } else if (exportState.deliveryMessage) {
+        setPopStatus(exportState.deliveryMessage, "success");
+      } else {
+        setPopStatus("Ready: " + res.totalCount + " messages collected.", "success");
+      }
+      setPopWarning(res.partialLoaded ? res.partialNote : "");
+    } else if (exportState.phase === "error") {
+      popEls.countEl.textContent = info.loadedCount + " visible now";
+      popEls.countEl.classList.add("muted");
+      setPopStatus(exportState.error || "Failed to export conversation.", "error");
+      setPopWarning("");
+    } else {
+      popEls.countEl.textContent = info.loadedCount + " visible now";
+      popEls.countEl.classList.remove("muted");
+      setPopStatus("", "");
+      setPopWarning("");
+    }
+    positionPopover();
+  }
+
+  function mountInlineButtonIfNeeded() {
+    mountScheduled = false;
+    resetStateIfNavigated();
+
+    if (!isConversationPage()) {
+      if (inlineHost && inlineHost.isConnected) inlineHost.remove();
+      closePopover();
+      return;
+    }
+
+    const anchor = findComposerAnchor();
+    if (!anchor) return;
+
+    const host = ensureInlineButtonHost();
+    if (host.parentElement !== anchor.parent || host.nextElementSibling !== anchor.beforeNode) {
+      anchor.parent.insertBefore(host, anchor.beforeNode);
+    }
+    syncInlineAndPopoverUi();
+  }
+
+  function scheduleMountCheck() {
+    if (mountScheduled) return;
+    mountScheduled = true;
+    setTimeout(mountInlineButtonIfNeeded, 200);
+  }
+
+  function handleDocClickOutside(e) {
+    if (!popoverOpen) return;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+    if (
+      (popoverHost && path.includes(popoverHost)) ||
+      (inlineHost && path.includes(inlineHost))
+    ) {
+      return;
+    }
+    closePopover();
+  }
+
+  function handleKeyDown(e) {
+    if (e.key === "Escape" && popoverOpen) {
+      closePopover();
+    }
+  }
+
+  uiListeners.add(syncInlineAndPopoverUi);
+  document.addEventListener("click", handleDocClickOutside, true);
+  document.addEventListener("keydown", handleKeyDown);
+  window.addEventListener("resize", positionPopover);
+  window.addEventListener("popstate", scheduleMountCheck);
+
+  domObserver = new MutationObserver(() => {
+    if (!isConversationPage()) {
+      if (inlineHost && inlineHost.isConnected) {
+        inlineHost.remove();
+        closePopover();
+      }
+      return;
+    }
+    if (!inlineHost || !inlineHost.isConnected) {
+      scheduleMountCheck();
+    }
+  });
+  if (document.body) {
+    domObserver.observe(document.body, { childList: true, subtree: true });
+  }
+
+  uiTicker = setInterval(() => {
+    resetStateIfNavigated();
+    if (isConversationPage() && (!inlineHost || !inlineHost.isConnected)) {
+      mountInlineButtonIfNeeded();
+    }
+    if (exportState.running || popoverOpen) {
+      syncInlineAndPopoverUi();
+    }
+  }, 500);
+
+  mountInlineButtonIfNeeded();
+
+  window.__chatgptExporterCleanup = () => {
+    uiListeners.delete(syncInlineAndPopoverUi);
+    document.removeEventListener("click", handleDocClickOutside, true);
+    document.removeEventListener("keydown", handleKeyDown);
+    window.removeEventListener("resize", positionPopover);
+    window.removeEventListener("popstate", scheduleMountCheck);
+    if (domObserver) domObserver.disconnect();
+    if (uiTicker) clearInterval(uiTicker);
+    if (inlineHost) inlineHost.remove();
+    if (popoverHost) popoverHost.remove();
+  };
 })();

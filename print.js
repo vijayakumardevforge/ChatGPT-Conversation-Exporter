@@ -222,28 +222,48 @@
     window.print();
   });
 
-  try {
-    const raw = localStorage.getItem(PRINT_STORAGE_KEY);
-    if (!raw) {
-      infoEl.textContent = "No export data found.";
-      const empty = document.createElement("div");
-      empty.className = "empty-state";
-      empty.textContent =
-        "No exported conversation payload was found. Open a ChatGPT tab, select PDF in the extension popup, and click Export PDF again.";
-      pageEl.appendChild(empty);
-      printBtn.disabled = true;
-      return;
+  async function loadPayload() {
+    const params = new URLSearchParams(window.location.search);
+    const sourceTabIdRaw = params.get("sourceTabId");
+    if (sourceTabIdRaw) {
+      const sourceTabId = Number(sourceTabIdRaw);
+      if (Number.isInteger(sourceTabId) && sourceTabId > 0) {
+        const res = await chrome.tabs.sendMessage(sourceTabId, { action: "getExportStatus" });
+        if (res && res.ok && res.result) {
+          return res.result;
+        }
+      }
     }
 
+    const raw = localStorage.getItem(PRINT_STORAGE_KEY);
+    if (!raw) return null;
     const payload = JSON.parse(raw);
     localStorage.removeItem(PRINT_STORAGE_KEY);
-    renderDocument(payload);
-  } catch (err) {
-    infoEl.textContent = "Failed to render printable conversation.";
-    const empty = document.createElement("div");
-    empty.className = "empty-state";
-    empty.textContent = err && err.message ? err.message : "Invalid print payload.";
-    pageEl.appendChild(empty);
-    printBtn.disabled = true;
+    return payload;
   }
+
+  (async () => {
+    try {
+      const payload = await loadPayload();
+      if (!payload) {
+        infoEl.textContent = "No export data found.";
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent =
+          "No exported conversation payload was found. Open a ChatGPT tab, select PDF in the extension popup, and click Export PDF again.";
+        pageEl.appendChild(empty);
+        printBtn.disabled = true;
+        return;
+      }
+
+      renderDocument(payload);
+    } catch (err) {
+      infoEl.textContent = "Failed to render printable conversation.";
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = err && err.message ? err.message : "Invalid print payload.";
+      pageEl.appendChild(empty);
+      printBtn.disabled = true;
+    }
+  })();
 })();

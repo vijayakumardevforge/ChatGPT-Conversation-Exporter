@@ -7,7 +7,7 @@
   const statusEl = document.getElementById("status-msg");
   const warningEl = document.getElementById("warning-msg");
 
-  const EXPECTED_VERSION = 11;
+  const EXPECTED_VERSION = 12;
   const PRINT_STORAGE_KEY = "chatgptExporterPrintPayload";
 
   const FORMAT_LABELS = {
@@ -272,6 +272,15 @@
     }
   }
 
+  async function notifyDelivered(message) {
+    if (!activeTabId) return;
+    try {
+      await sendTabMessage(activeTabId, { action: "markDelivered", message });
+    } catch {
+      // Ignore if tab closed.
+    }
+  }
+
   async function completeAction(data) {
     if (!data.cancelled) {
       cachedExportData = data;
@@ -285,24 +294,23 @@
       const content = formatForExport(data, copyFormat);
       await navigator.clipboard.writeText(content);
       const label = copyFormat.toUpperCase();
-      showStatus(
+      const statusText =
         "Copied " +
-          data.totalCount +
-          " messages as " +
-          label +
-          (selectedFormat === "pdf" ? " (Markdown for paste)" : "") +
-          "!",
-        "success"
-      );
+        data.totalCount +
+        " messages as " +
+        label +
+        (selectedFormat === "pdf" ? " (Markdown for paste)" : "") +
+        "!";
+      showStatus(statusText, "success");
+      await notifyDelivered(statusText);
       return;
     }
 
     if (selectedFormat === "pdf") {
       await openPdfView(data);
-      showStatus(
-        "Opened printable PDF view for " + data.totalCount + " messages.",
-        "success"
-      );
+      const statusText = "Opened printable PDF view for " + data.totalCount + " messages.";
+      showStatus(statusText, "success");
+      await notifyDelivered(statusText);
       return;
     }
 
@@ -310,15 +318,15 @@
     const content = formatForExport(data, selectedFormat);
     await downloadFile(filename, content, MIME_TYPES[selectedFormat]);
 
-    showStatus(
+    const statusText =
       (data.partialLoaded ? "Exported " : "Exported full chat (") +
-        data.totalCount +
-        (data.partialLoaded ? " messages" : " messages)") +
-        ' to "' +
-        filename +
-        '".',
-      "success"
-    );
+      data.totalCount +
+      (data.partialLoaded ? " messages" : " messages)") +
+      ' to "' +
+      filename +
+      '".';
+    showStatus(statusText, "success");
+    await notifyDelivered(statusText);
   }
 
   function stopPolling() {
@@ -429,10 +437,15 @@
     }
 
     setControlsBusy(true, mode);
-    showStatus("Scanning full conversation... (keep popup open)", "info");
+    showStatus("Scanning full conversation... (you can keep or reopen popup)", "info");
 
     try {
-      const started = await sendTabMessage(activeTabId, { action: "startExport" });
+      const started = await sendTabMessage(activeTabId, {
+        action: "startExport",
+        mode,
+        format: formatSelect.value,
+        source: "toolbar"
+      });
       if (!started || !started.ok) {
         showStatus((started && started.error) || "Could not start export.", "error");
         setControlsBusy(false, mode);
@@ -499,6 +512,51 @@
       exportBtn.disabled = false;
       copyBtn.disabled = false;
       formatSelect.disabled = false;
+
+      // Resume live progress or show result if an export was already started before popup reopened.
+      const st = await sendTabMessage(activeTabId, { action: "getExportStatus" });
+      if (st && st.ok) {
+        if (st.activeJob && st.activeJob.format && FORMAT_LABELS[st.activeJob.format]) {
+          formatSelect.value = st.activeJob.format;
+          updateActionLabels();
+        }
+        if (st.running) {
+          pendingAction = (st.activeJob && st.activeJob.mode) || "download";
+          setControlsBusy(true, pendingAction);
+          await pollExportProgress();
+          if (isBusy && !pollTimer) {
+            pollTimer = setInterval(pollExportProgress, 250);
+          }
+        } else if (st.phase === "done" && st.result) {
+          if (!st.result.cancelled) {
+            cachedExportData = st.result;
+          }
+          updateSummaryUI(st.result);
+          if (st.delivered) {
+            showStatus(
+              st.deliveryMessage ||
+                "Completed: " + st.result.totalCount + " messages ready.",
+              "success"
+            );
+          } else {
+            pendingAction = (st.activeJob && st.activeJob.mode) || "download";
+            try {
+              await completeAction(st.result);
+            } catch {
+              showStatus(
+                "Ready (" +
+                  st.result.totalCount +
+                  " messages). Click " +
+                  (pendingAction === "copy" ? "Copy" : "Export") +
+                  " to finish.",
+                "success"
+              );
+            }
+          }
+        } else if (st.phase === "error" && st.error) {
+          showStatus(st.error, "error");
+        }
+      }
     } catch (err) {
       titleEl.textContent = "Unavailable";
       countEl.textContent = "—";
